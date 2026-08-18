@@ -1184,7 +1184,9 @@ def batch_to_device_stream(
     native_batcher
         "auto" uses the C++ KvikIO batch builder when available and falls back
         to the Python prefetcher otherwise. True requires the native builder.
-        False always uses the Python prefetcher.
+        False always uses the Python prefetcher. "stf" selects the
+        experimental CUDASTF-backed pipeline (requires the cuda-stf
+        package; see `cuphoton.xdr.stf_prefetch`).
     section
         Optional 2D ROI applied uniformly to CompImageHDUs.
     stream
@@ -1224,12 +1226,17 @@ def batch_to_device_stream(
     if (
         native_batcher is not True
         and native_batcher is not False
-        and native_batcher != "auto"
+        and native_batcher not in ("auto", "stf")
     ):
-        raise ValueError("native_batcher must be 'auto', True, or False")
+        raise ValueError(
+            "native_batcher must be 'auto', 'stf', True, or False"
+        )
     configure_kvikio_parallelism()
-    NativeBatchBuilder, native_plan_files = _native_batch_components(
-        native_batcher
+    use_stf = native_batcher == "stf"
+    NativeBatchBuilder, native_plan_files = (
+        (None, None)
+        if use_stf
+        else _native_batch_components(native_batcher)
     )
 
     # stf-port spike, lane 0: run the whole pipeline on a dedicated
@@ -1251,6 +1258,23 @@ def batch_to_device_stream(
 
     specs = _probe_output_specs(paths[0], hdu_indices, section=section)
     outs = _prepare_output_arrays(out, specs, n_files)
+
+    if use_stf:
+        from .stf_prefetch import consume_stf_batches
+
+        consume_stf_batches(
+            paths,
+            hdu_indices,
+            outs,
+            decode_batch_files=decode_batch_files,
+            native_read_threads=native_read_threads,
+            native_plan_threads=native_plan_threads,
+            section=section,
+            stream=stream,
+        )
+        if owned_stream is not None:
+            owned_stream.synchronize()
+        return tuple(outs)
 
     if NativeBatchBuilder is not None:
         _consume_native_batches(
