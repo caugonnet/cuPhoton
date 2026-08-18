@@ -42,6 +42,36 @@ class _StagedGroup:
     pinned_mem: object  # keeps the pinned allocation alive
     host_buf: np.ndarray  # uint8 view over pinned_mem
     base_offsets: list[int]  # per-file segment base inside host_buf
+    # per-file {hdu_slot: np.ndarray[int64]} gzip header lengths parsed
+    # host-side from the staging bytes (removes the decode task's D2H peek).
+    header_sizes: list[dict]
+
+
+def _parse_group_header_sizes(
+    planned_group: list,
+    host_buf: np.ndarray,
+    base_offsets: list[int],
+) -> list[dict]:
+    """Parse gzip tile header lengths from the staged host bytes."""
+    from .nvcomp_batch import _parse_gzip_header_len
+
+    peek_len = 16
+    per_file: list[dict] = []
+    for item, base in zip(planned_group, base_offsets):
+        slots: dict = {}
+        for slot, hdu in enumerate(item.hdus):
+            if hdu.kind != "comp":
+                continue
+            tile_offsets = base + hdu.file_host_offset + hdu.heap_rel_offsets
+            sizes = np.empty(tile_offsets.size, dtype=np.int64)
+            buf = host_buf
+            for i, off in enumerate(tile_offsets):
+                sizes[i] = _parse_gzip_header_len(
+                    buf[off : off + peek_len].tobytes()
+                )
+            slots[slot] = sizes
+        per_file.append(slots)
+    return per_file
 
 
 def _stage_group(planned_group: list) -> _StagedGroup:
@@ -86,6 +116,9 @@ def _stage_group(planned_group: list) -> _StagedGroup:
         pinned_mem=pinned_mem,
         host_buf=host_buf,
         base_offsets=base_offsets,
+        header_sizes=_parse_group_header_sizes(
+            planned_group, host_buf, base_offsets
+        ),
     )
 
 
@@ -185,9 +218,12 @@ def consume_stf_batches(
                             host_buf=staged_dev,
                             hdus=item.hdus,
                             buffer_base_offset=base,
+                            hdu_header_sizes=hdr,
                         )
-                        for item, base in zip(
-                            staged.planned, staged.base_offsets
+                        for item, base, hdr in zip(
+                            staged.planned,
+                            staged.base_offsets,
+                            staged.header_sizes,
                         )
                     ]
                     with task_stream:

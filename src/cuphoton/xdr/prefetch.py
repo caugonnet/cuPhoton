@@ -108,6 +108,9 @@ class PrefetchedFile:
     host_buf: object  # pinned uint8 host buffer or native device batch buffer
     hdus: list[_HduPlan]
     buffer_base_offset: int = 0
+    # Optional per-HDU-slot precomputed gzip header lengths (host-side
+    # parse of the staging bytes); see _CompBatchEntry.header_sizes.
+    hdu_header_sizes: dict | None = None
 
 
 @dataclass
@@ -240,6 +243,10 @@ class _CompBatchEntry:
     file_host_buf: object
     out: object
     file_buffer_offset: int = 0
+    # Optional per-tile gzip header lengths precomputed host-side (from the
+    # pinned staging bytes). When every entry in a batch carries them, the
+    # decode skips its blocking D2H header peek.
+    header_sizes: object = None
 
 
 @dataclass
@@ -420,6 +427,9 @@ def _consume_comp_batch(
     lengths_parts = []
     out_bytes_parts = []
     postprocess_ranges = []
+    header_sizes_parts = (
+        [] if all(e.header_sizes is not None for e in entries) else None
+    )
 
     comp_cursor = 0
     tile_cursor = 0
@@ -453,6 +463,8 @@ def _consume_comp_batch(
             rel_offsets_parts.append(plan_item.heap_rel_offsets + comp_base)
             lengths_parts.append(plan["sel_lengths"])
             out_bytes_parts.append(plan["out_bytes"])
+            if header_sizes_parts is not None:
+                header_sizes_parts.append(entry.header_sizes)
             postprocess_ranges.append(
                 (
                     entry,
@@ -471,6 +483,11 @@ def _consume_comp_batch(
         rel_offsets = np.concatenate(rel_offsets_parts)
         lengths = np.concatenate(lengths_parts)
         out_bytes = np.concatenate(out_bytes_parts)
+        header_sizes = (
+            np.concatenate(header_sizes_parts)
+            if header_sizes_parts is not None
+            else None
+        )
 
         d_pixels, tile_byte_offsets_np = (
             GpuCompImageReader.inflate_device_heap(
@@ -480,6 +497,7 @@ def _consume_comp_batch(
                 out_bytes=out_bytes,
                 stream=stream,
                 keepalive=keepalive,
+                header_sizes=header_sizes,
             )
         )
         if keepalive is not None:
@@ -571,6 +589,7 @@ def _consume_prefetched_group(
                         file_host_buf=item.host_buf,
                         out=target,
                         file_buffer_offset=item.buffer_base_offset,
+                        header_sizes=(item.hdu_header_sizes or {}).get(slot),
                     )
                 )
             elif plan_item.kind == "image":
