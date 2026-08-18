@@ -1188,7 +1188,9 @@ def batch_to_device_stream(
     section
         Optional 2D ROI applied uniformly to CompImageHDUs.
     stream
-        Optional CuPy stream for the consumer side.
+        Optional CuPy stream for the consumer side. Defaults to the
+        dedicated xdr stream (see ``gds.get_xdr_stream``), which is
+        synchronized before this function returns.
     out
         Optional preallocated output array, or one array per HDU index. Each
         array must have shape ``(len(paths), ...)``, the expected dtype, and
@@ -1230,6 +1232,23 @@ def batch_to_device_stream(
         native_batcher
     )
 
+    # stf-port spike, lane 0: run the whole pipeline on a dedicated
+    # non-null stream instead of the null stream when the caller does not
+    # provide one. Order it after the caller's current stream on entry and
+    # synchronize it before returning, so caller-visible semantics are
+    # unchanged while the pipeline itself is null-stream-free.
+    owned_stream = None
+    if stream is None:
+        import cupy as cp
+
+        from .gds import get_xdr_stream
+
+        stream = get_xdr_stream()
+        owned_stream = stream
+        entry_event = cp.cuda.Event(block=False, disable_timing=True)
+        entry_event.record(cp.cuda.get_current_stream())
+        stream.wait_event(entry_event)
+
     specs = _probe_output_specs(paths[0], hdu_indices, section=section)
     outs = _prepare_output_arrays(out, specs, n_files)
 
@@ -1247,6 +1266,8 @@ def batch_to_device_stream(
             NativeBatchBuilder=NativeBatchBuilder,
             native_plan_files=native_plan_files,
         )
+        if owned_stream is not None:
+            owned_stream.synchronize()
         return tuple(outs)
 
     # Kick off the prefetcher.
@@ -1291,4 +1312,6 @@ def batch_to_device_stream(
     if prefetcher.error is not None:
         raise prefetcher.error
 
+    if owned_stream is not None:
+        owned_stream.synchronize()
     return tuple(outs)
