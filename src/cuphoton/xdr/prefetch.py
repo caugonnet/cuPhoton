@@ -4,12 +4,19 @@
 
 """Multi-file prefetch pipeline for `batch_to_device_stream`.
 
-Architecture: a producer builds pinned-host file batches while the main
-consumer stages the previous batch H→D and runs one batched nvCOMP inflate
-before scattering each HDU into its output. When the optional native batcher
-is available, a C++ worker pool reads and queues whole file batches so batch
-N+1 can be built while batch N is decoding. Otherwise the original Python
-per-file prefetcher is used as a fallback.
+Architecture: planning (native CFITSIO byte-span plans) and pinned-host
+staging (KvikIO span reads + host-side gzip header sizing) are shared,
+backend-neutral pieces of this module. The *orchestration* layer — the
+machinery that moves staged bytes through the batched nvCOMP decode and
+tracks lifetime/completion — is the swappable piece, behind a small
+internal seam (`_make_orchestrator`):
+
+- `_EventOrchestrator` (default): the hand-rolled machinery. When the
+  optional native batcher is available, a C++ worker pool reads and
+  queues whole file batches so batch N+1 can be built while batch N is
+  decoding, bounded by an event-polled in-flight deque. Otherwise a
+  Python per-file prefetcher thread feeds a bounded queue and the
+  consumer groups files into decode batches.
 
 The streaming path handles uncompressed image HDUs and `CompImageHDU` with
 `ZCMPTYPE in {GZIP_1, GZIP_2}`.
@@ -108,6 +115,9 @@ class PrefetchedFile:
     host_buf: object  # pinned uint8 host buffer or native device batch buffer
     hdus: list[_HduPlan]
     buffer_base_offset: int = 0
+    # Optional per-HDU-slot precomputed gzip header lengths (host-side
+    # parse of the staging bytes); see _CompBatchEntry.header_sizes.
+    hdu_header_sizes: dict | None = None
 
 
 @dataclass
@@ -240,6 +250,10 @@ class _CompBatchEntry:
     file_host_buf: object
     out: object
     file_buffer_offset: int = 0
+    # Optional per-tile gzip header lengths precomputed host-side (from the
+    # pinned staging bytes). When every entry in a batch carries them, the
+    # decode skips its blocking D2H header peek.
+    header_sizes: object = None
 
 
 @dataclass
@@ -274,6 +288,119 @@ def _plan_file(
             f"{len(native_items)} files for one requested file"
         )
     return _planned_file_from_native_tuple(native_items[0])
+
+
+# ---- shared pinned staging (backend-neutral) -------------------------------
+#
+# Both orchestrators stage the planned byte spans the same way: KvikIO
+# preads into pinned host memory, plus a host-side parse of each gzip
+# tile's header length (so the decode path can skip its blocking D2H
+# header peek). The event orchestrator stages one file per buffer (a
+# singleton group); the STF orchestrator stages one decode group per
+# buffer. There is exactly one implementation of the read loop and the
+# header sizing.
+
+
+@dataclass
+class _StagedGroup:
+    """One or more planned files staged into a single pinned host buffer."""
+
+    planned: list[_PlannedFile]
+    pinned_mem: object  # keeps the pinned allocation alive
+    host_buf: np.ndarray  # uint8 view over pinned_mem
+    base_offsets: list[int]  # per-file segment base inside host_buf
+    # per-file {hdu_slot: np.ndarray[int64]} gzip header lengths parsed
+    # host-side from the staging bytes.
+    header_sizes: list[dict]
+
+
+def _read_file_spans(
+    host_buf: np.ndarray,
+    planned: _PlannedFile,
+    *,
+    base_offset: int = 0,
+) -> None:
+    """Issue all of one file's planned span reads into ``host_buf``.
+
+    Same read path for every orchestrator (`kvikio.CuFile.pread` into
+    pinned host memory). Issues every span before waiting: KvikIO
+    partitions large spans internally and executes independent spans in
+    its own thread pool; the `.get()` waits release the GIL. KvikIO
+    parallelism is configured once at pipeline entry — not here, because
+    this helper may run on several staging threads concurrently and the
+    KvikIO thread pool cannot be resized while reads are in flight.
+    """
+    import kvikio
+
+    with kvikio.CuFile(planned.path, "r") as f:
+        futures = [
+            f.pread(
+                host_buf[
+                    base_offset
+                    + span.host_offset : base_offset
+                    + span.host_offset
+                    + span.nbytes
+                ],
+                size=span.nbytes,
+                file_offset=span.file_offset,
+            )
+            for span in planned.spans
+        ]
+        for fut in futures:
+            fut.get()
+
+
+def _parse_hdu_header_sizes(
+    planned: _PlannedFile,
+    host_buf: np.ndarray,
+    base_offset: int = 0,
+) -> dict:
+    """Parse gzip tile header lengths from one file's staged host bytes."""
+    from .nvcomp_batch import _parse_gzip_header_len
+
+    peek_len = 16
+    slots: dict = {}
+    for slot, hdu in enumerate(planned.hdus):
+        if hdu.kind != "comp":
+            continue
+        tile_offsets = (
+            base_offset + hdu.file_host_offset + hdu.heap_rel_offsets
+        )
+        sizes = np.empty(tile_offsets.size, dtype=np.int64)
+        for i, off in enumerate(tile_offsets):
+            sizes[i] = _parse_gzip_header_len(
+                host_buf[off : off + peek_len].tobytes()
+            )
+        slots[slot] = sizes
+    return slots
+
+
+def _stage_group(planned_group: list[_PlannedFile]) -> _StagedGroup:
+    """Read a group's byte spans into a single pinned staging buffer."""
+    import cupy as cp
+
+    base_offsets: list[int] = []
+    total = 0
+    for item in planned_group:
+        base_offsets.append(total)
+        total += int(item.total_bytes)
+
+    pinned_mem = cp.cuda.alloc_pinned_memory(max(total, 1))
+    host_buf = np.frombuffer(pinned_mem, dtype=np.uint8, count=max(total, 1))
+
+    for item, base in zip(planned_group, base_offsets):
+        _read_file_spans(host_buf, item, base_offset=base)
+
+    return _StagedGroup(
+        planned=planned_group,
+        pinned_mem=pinned_mem,
+        host_buf=host_buf,
+        base_offsets=base_offsets,
+        header_sizes=[
+            _parse_hdu_header_sizes(item, host_buf, base)
+            for item, base in zip(planned_group, base_offsets)
+        ],
+    )
 
 
 class _FilePrefetcher(threading.Thread):
@@ -316,42 +443,15 @@ class _FilePrefetcher(threading.Thread):
             section=self.section,
         )
 
-        import cupy as cp
-
-        mem = cp.cuda.alloc_pinned_memory(planned.total_bytes)
-        host_buf = np.frombuffer(
-            mem, dtype=np.uint8, count=planned.total_bytes
-        )
-
-        # Issue all planned spans before waiting. KvikIO partitions large
-        # spans internally and can execute independent spans in the same
-        # thread pool.
-        import kvikio
-
-        configure_kvikio_parallelism()
-        with kvikio.CuFile(planned.path, "r") as f:
-            futures = []
-            for span in planned.spans:
-                view = host_buf[
-                    span.host_offset : span.host_offset + span.nbytes
-                ]
-                futures.append(
-                    f.pread(
-                        view,
-                        size=span.nbytes,
-                        file_offset=span.file_offset,
-                    )
-                )
-            # Block until all reads for this file complete. This is where
-            # kvikio releases the GIL and the consumer thread makes progress.
-            for fut in futures:
-                fut.get()
+        # Shared staging path, one file per pinned buffer (singleton group).
+        staged = _stage_group([planned])
 
         return PrefetchedFile(
             path=planned.path,
             file_index=planned.file_index,
-            host_buf=host_buf,
+            host_buf=staged.host_buf,
             hdus=planned.hdus,
+            hdu_header_sizes=staged.header_sizes[0],
         )
 
     def run(self) -> None:
@@ -420,6 +520,9 @@ def _consume_comp_batch(
     lengths_parts = []
     out_bytes_parts = []
     postprocess_ranges = []
+    header_sizes_parts = (
+        [] if all(e.header_sizes is not None for e in entries) else None
+    )
 
     comp_cursor = 0
     tile_cursor = 0
@@ -453,6 +556,8 @@ def _consume_comp_batch(
             rel_offsets_parts.append(plan_item.heap_rel_offsets + comp_base)
             lengths_parts.append(plan["sel_lengths"])
             out_bytes_parts.append(plan["out_bytes"])
+            if header_sizes_parts is not None:
+                header_sizes_parts.append(entry.header_sizes)
             postprocess_ranges.append(
                 (
                     entry,
@@ -471,6 +576,11 @@ def _consume_comp_batch(
         rel_offsets = np.concatenate(rel_offsets_parts)
         lengths = np.concatenate(lengths_parts)
         out_bytes = np.concatenate(out_bytes_parts)
+        header_sizes = (
+            np.concatenate(header_sizes_parts)
+            if header_sizes_parts is not None
+            else None
+        )
 
         d_pixels, tile_byte_offsets_np = (
             GpuCompImageReader.inflate_device_heap(
@@ -480,6 +590,7 @@ def _consume_comp_batch(
                 out_bytes=out_bytes,
                 stream=stream,
                 keepalive=keepalive,
+                header_sizes=header_sizes,
             )
         )
         if keepalive is not None:
@@ -571,6 +682,7 @@ def _consume_prefetched_group(
                         file_host_buf=item.host_buf,
                         out=target,
                         file_buffer_offset=item.buffer_base_offset,
+                        header_sizes=(item.hdu_header_sizes or {}).get(slot),
                     )
                 )
             elif plan_item.kind == "image":
@@ -1138,6 +1250,139 @@ def _consume_native_batches(
             planner.join()
 
 
+# ---- orchestration seam -----------------------------------------------------
+#
+# Planning and staging above are backend-neutral; everything below the
+# seam decides *how* staged bytes move through the batched decode and how
+# lifetime/completion are tracked. `_make_orchestrator` resolves one of
+# two implementations per call.
+
+
+class _EventOrchestrator:
+    """The hand-rolled orchestration (default).
+
+    Owns both front-ends of the existing event/queue machinery:
+
+    - native C++ KvikIO batch builder when it is available — whole file
+      batches are read into device memory by a C++ worker pool while the
+      consumer decodes, bounded by an event-polled in-flight deque
+      (``batch_queue_depth``);
+    - otherwise a Python `_FilePrefetcher` daemon thread stages files
+      into pinned buffers and feeds a bounded queue (back-pressure =
+      ``prefetch_depth``); the consumer groups files into decode batches
+      and completion is the pipeline stream's final synchronize.
+    """
+
+    def __init__(self, NativeBatchBuilder, native_plan_files):
+        self._NativeBatchBuilder = NativeBatchBuilder
+        self._native_plan_files = native_plan_files
+
+    def run(
+        self,
+        paths: Sequence[Path],
+        hdu_indices: Sequence[int],
+        outs: list,
+        *,
+        prefetch_depth: int,
+        decode_batch_files: int,
+        batch_queue_depth: int,
+        native_read_threads: int,
+        native_plan_threads: int,
+        section,
+        stream,
+    ) -> None:
+        if self._NativeBatchBuilder is not None:
+            _consume_native_batches(
+                paths,
+                hdu_indices,
+                outs,
+                decode_batch_files=decode_batch_files,
+                batch_queue_depth=batch_queue_depth,
+                native_read_threads=native_read_threads,
+                native_plan_threads=native_plan_threads,
+                section=section,
+                stream=stream,
+                NativeBatchBuilder=self._NativeBatchBuilder,
+                native_plan_files=self._native_plan_files,
+            )
+            return
+
+        n_files = len(paths)
+
+        # Kick off the prefetcher.
+        q: queue.Queue = queue.Queue(maxsize=prefetch_depth)
+        prefetcher = _FilePrefetcher(paths, hdu_indices, q, section=section)
+        prefetcher.start()
+
+        # In-flight GPU batch lifetime handles. Historically the Python
+        # lane needed none of this: the decode's D2H gzip-header peek was
+        # an implicit per-batch synchronization, so each group's pinned
+        # staging buffer had always been fully copied H2D by the time the
+        # group was dropped. With header sizes precomputed host-side the
+        # decode is sync-free, so the pinned buffers must be kept alive
+        # (and bounded) with the same event-tracked handles the native
+        # lane uses — otherwise the pinned pool can hand a buffer back to
+        # the producer thread while its H2D copy is still in flight.
+        in_flight: deque[_GpuBatchHandle] = deque()
+        max_in_flight = max(1, int(batch_queue_depth))
+
+        def _submit(group: list[PrefetchedFile]) -> None:
+            in_flight.append(
+                _submit_prefetched_group(
+                    group, outs, stream=stream, owner=group
+                )
+            )
+            _release_completed_gpu_batches(in_flight)
+            if len(in_flight) > max_in_flight:
+                _wait_for_oldest_gpu_batch(in_flight)
+
+        # Consumer loop.
+        try:
+            received = 0
+            group: list[PrefetchedFile] = []
+            while received < n_files:
+                try:
+                    item = q.get(timeout=0.25)
+                except queue.Empty:
+                    if not prefetcher.is_alive():
+                        break
+                    continue
+                if item is _SENTINEL:
+                    # Prefetcher finished early (either done or errored).
+                    break
+                assert isinstance(item, PrefetchedFile)
+                group.append(item)
+                received += 1
+                if len(group) >= decode_batch_files:
+                    _submit(group)
+                    group = []
+
+            if group and prefetcher.error is None:
+                _submit(group)
+        finally:
+            try:
+                _wait_for_all_gpu_batches(in_flight)
+            finally:
+                # Signal the prefetcher to stop and drain any remaining
+                # items so a crashed consumer doesn't deadlock on a full
+                # queue.
+                prefetcher.request_stop()
+                try:
+                    while True:
+                        q.get_nowait()
+                except queue.Empty:
+                    pass
+                prefetcher.join()
+
+        if prefetcher.error is not None:
+            raise prefetcher.error
+
+
+def _make_orchestrator(native_batcher):
+    """Resolve the orchestration implementation for one call."""
+    return _EventOrchestrator(*_native_batch_components(native_batcher))
+
+
 def batch_to_device_stream(
     paths: Sequence[str | Path],
     hdu_indices: Iterable[int] = (1,),
@@ -1172,7 +1417,9 @@ def batch_to_device_stream(
     batch_queue_depth
         Maximum number of completed native file batches to keep in device
         memory. With the native batcher, 2 means "build batch N+1 while batch
-        N is staging/decoding." Ignored by the Python fallback path.
+        N is staging/decoding." The Python fallback path uses it to bound
+        its in-flight GPU decode batches (and thus live pinned staging
+        buffers).
     native_read_threads
         Number of native worker threads used for KvikIO reads into the native
         device batch buffer when the native batcher is enabled. None uses all
@@ -1228,9 +1475,7 @@ def batch_to_device_stream(
     ):
         raise ValueError("native_batcher must be 'auto', True, or False")
     configure_kvikio_parallelism()
-    NativeBatchBuilder, native_plan_files = _native_batch_components(
-        native_batcher
-    )
+    orchestrator = _make_orchestrator(native_batcher)
 
     # stf-port spike, lane 0: run the whole pipeline on a dedicated
     # non-null stream instead of the null stream when the caller does not
@@ -1252,65 +1497,18 @@ def batch_to_device_stream(
     specs = _probe_output_specs(paths[0], hdu_indices, section=section)
     outs = _prepare_output_arrays(out, specs, n_files)
 
-    if NativeBatchBuilder is not None:
-        _consume_native_batches(
-            paths,
-            hdu_indices,
-            outs,
-            decode_batch_files=decode_batch_files,
-            batch_queue_depth=batch_queue_depth,
-            native_read_threads=native_read_threads,
-            native_plan_threads=native_plan_threads,
-            section=section,
-            stream=stream,
-            NativeBatchBuilder=NativeBatchBuilder,
-            native_plan_files=native_plan_files,
-        )
-        if owned_stream is not None:
-            owned_stream.synchronize()
-        return tuple(outs)
-
-    # Kick off the prefetcher.
-    q: queue.Queue = queue.Queue(maxsize=prefetch_depth)
-    prefetcher = _FilePrefetcher(paths, hdu_indices, q, section=section)
-    prefetcher.start()
-
-    # Consumer loop.
-    try:
-        received = 0
-        group: list[PrefetchedFile] = []
-        while received < n_files:
-            try:
-                item = q.get(timeout=0.25)
-            except queue.Empty:
-                if not prefetcher.is_alive():
-                    break
-                continue
-            if item is _SENTINEL:
-                # Prefetcher finished early (either done or errored).
-                break
-            assert isinstance(item, PrefetchedFile)
-            group.append(item)
-            received += 1
-            if len(group) >= decode_batch_files:
-                _consume_prefetched_group(group, outs, stream)
-                group = []
-
-        if group and prefetcher.error is None:
-            _consume_prefetched_group(group, outs, stream)
-    finally:
-        # Signal the prefetcher to stop and drain any remaining items so a
-        # crashed consumer doesn't deadlock on a full queue.
-        prefetcher.request_stop()
-        try:
-            while True:
-                q.get_nowait()
-        except queue.Empty:
-            pass
-        prefetcher.join()
-
-    if prefetcher.error is not None:
-        raise prefetcher.error
+    orchestrator.run(
+        paths,
+        hdu_indices,
+        outs,
+        prefetch_depth=prefetch_depth,
+        decode_batch_files=decode_batch_files,
+        batch_queue_depth=batch_queue_depth,
+        native_read_threads=native_read_threads,
+        native_plan_threads=native_plan_threads,
+        section=section,
+        stream=stream,
+    )
 
     if owned_stream is not None:
         owned_stream.synchronize()
