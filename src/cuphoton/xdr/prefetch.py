@@ -17,6 +17,11 @@ internal seam (`_make_orchestrator`):
   decoding, bounded by an event-polled in-flight deque. Otherwise a
   Python per-file prefetcher thread feeds a bounded queue and the
   consumer groups files into decode batches.
+- `_StfOrchestrator` (opt-in, ``native_batcher="stf"``): CUDASTF owns
+  transfers, ordering, and completion; staged group buffers and output
+  slices are adopted as ``logical_data`` and decode runs as one task
+  per group on the STF stream pool. Requires the ``cuda-stf`` package
+  (imported lazily, only when selected).
 
 The streaming path handles uncompressed image HDUs and `CompImageHDU` with
 `ZCMPTYPE in {GZIP_1, GZIP_2}`.
@@ -1378,8 +1383,157 @@ class _EventOrchestrator:
             raise prefetcher.error
 
 
+class _StfOrchestrator:
+    """CUDASTF-backed orchestration (opt-in via ``native_batcher="stf"``).
+
+    Replaces the hand-rolled producer/consumer machinery (event polling,
+    lifetime deques, back-pressure queues) with `cuda.stf` dependency
+    tracking:
+
+    - A small host thread pool fills one pinned staging buffer per decode
+      group via the shared staging path (`_stage_group` — host-side by
+      design, CFITSIO/KvikIO reads are not GPU work).
+    - Each group's staging buffer is adopted as an STF ``logical_data``;
+      the H2D transfer is issued by STF when the decode task declares a
+      ``read()`` dependency on it, stream-ordered on the task's stream.
+    - Output slices are adopted zero-copy via ``__cuda_array_interface__``
+      and declared ``rw()``, so group decode tasks are independent in the
+      DAG and STF may overlap them on its stream pool.
+    - Buffer lifetime and completion are owned by the STF runtime;
+      ``ctx.finalize()`` replaces the manual event/deque dance.
+
+    Requires the ``cuda-stf`` Python package (imported lazily, in the
+    factory, so it stays an optional dependency).
+    """
+
+    def __init__(self, stf_module):
+        self._stf = stf_module
+
+    def run(
+        self,
+        paths: Sequence[Path],
+        hdu_indices: Sequence[int],
+        outs: list,
+        *,
+        prefetch_depth: int,
+        decode_batch_files: int,
+        batch_queue_depth: int,
+        native_read_threads: int,
+        native_plan_threads: int,
+        section,
+        stream,
+    ) -> None:
+        import cupy as cp
+
+        stf = self._stf
+
+        from .planning import plan_native_files
+
+        # Plan every file up front with the threaded native planner (same
+        # planner the other rungs use).
+        native_items = plan_native_files(
+            [str(p) for p in paths],
+            list(range(len(paths))),
+            hdu_indices,
+            int(native_plan_threads),
+            section,
+        )
+        planned = [
+            _planned_file_from_native_tuple(item) for item in native_items
+        ]
+
+        groups = [
+            planned[i : i + int(decode_batch_files)]
+            for i in range(0, len(planned), int(decode_batch_files))
+        ]
+
+        ctx = stf.context()
+        device = stf.data_place.device(int(cp.cuda.Device().id))
+
+        # Adopt output slices zero-copy (CAI). Slices are disjoint views of
+        # the stacked output arrays, one logical_data per (HDU slot, file).
+        out_lds = {
+            (slot, file_index): ctx.logical_data(
+                outs[slot][file_index],
+                device,
+                name=f"out[{slot}][{file_index}]",
+            )
+            for slot in range(len(outs))
+            for file_index in range(len(paths))
+        }
+
+        # keepalive for pooled/temporary device buffers created inside
+        # tasks; released after finalize() has synchronized task streams.
+        run_keepalive: list = []
+        staged_keepalive: list = []
+
+        read_workers = max(1, int(native_read_threads))
+        try:
+            with ThreadPoolExecutor(
+                max_workers=read_workers, thread_name_prefix="xdr-stf-read"
+            ) as executor:
+                staged_futures = [
+                    executor.submit(_stage_group, group) for group in groups
+                ]
+                for staged_future in staged_futures:
+                    staged = staged_future.result()
+                    staged_keepalive.append(staged)
+                    l_staged = ctx.logical_data(staged.host_buf)
+                    deps = [l_staged.read(device)]
+                    for item in staged.planned:
+                        for slot in range(len(outs)):
+                            deps.append(
+                                out_lds[(slot, item.file_index)].rw(device)
+                            )
+
+                    with ctx.task(*deps) as t:
+                        task_stream = cp.cuda.ExternalStream(t.stream_ptr())
+                        staged_dev = cp.asarray(t.get_arg_cai(0))
+                        items = [
+                            PrefetchedFile(
+                                path=item.path,
+                                file_index=item.file_index,
+                                host_buf=staged_dev,
+                                hdus=item.hdus,
+                                buffer_base_offset=base,
+                                hdu_header_sizes=hdr,
+                            )
+                            for item, base, hdr in zip(
+                                staged.planned,
+                                staged.base_offsets,
+                                staged.header_sizes,
+                            )
+                        ]
+                        with task_stream:
+                            _consume_prefetched_group(
+                                items,
+                                outs,
+                                task_stream,
+                                keepalive=run_keepalive,
+                            )
+        finally:
+            ctx.finalize()
+            run_keepalive.clear()
+            staged_keepalive.clear()
+
+
 def _make_orchestrator(native_batcher):
-    """Resolve the orchestration implementation for one call."""
+    """Resolve the orchestration implementation for one call.
+
+    ``"stf"`` selects the CUDASTF-backed orchestrator (raises a
+    RuntimeError if the optional ``cuda-stf`` package is missing); every
+    other accepted value resolves the existing event/queue machinery,
+    with the native C++ batch builder according to the ladder policy.
+    """
+    if native_batcher == "stf":
+        try:
+            import cuda.stf._experimental as stf
+        except ImportError as exc:  # pragma: no cover - env dependent
+            raise RuntimeError(
+                "native_batcher='stf' requires the cuda-stf Python "
+                "package (cuda.stf._experimental)"
+            ) from exc
+        return _StfOrchestrator(stf)
     return _EventOrchestrator(*_native_batch_components(native_batcher))
 
 
@@ -1431,7 +1585,9 @@ def batch_to_device_stream(
     native_batcher
         "auto" uses the C++ KvikIO batch builder when available and falls back
         to the Python prefetcher otherwise. True requires the native builder.
-        False always uses the Python prefetcher.
+        False always uses the Python prefetcher. "stf" selects the
+        experimental CUDASTF-backed orchestrator (requires the cuda-stf
+        package; see `_StfOrchestrator`).
     section
         Optional 2D ROI applied uniformly to CompImageHDUs.
     stream
@@ -1471,9 +1627,11 @@ def batch_to_device_stream(
     if (
         native_batcher is not True
         and native_batcher is not False
-        and native_batcher != "auto"
+        and native_batcher not in ("auto", "stf")
     ):
-        raise ValueError("native_batcher must be 'auto', True, or False")
+        raise ValueError(
+            "native_batcher must be 'auto', 'stf', True, or False"
+        )
     configure_kvikio_parallelism()
     orchestrator = _make_orchestrator(native_batcher)
 
