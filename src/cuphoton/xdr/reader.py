@@ -83,6 +83,13 @@ class GpuImageReader:
         """
         import cupy as cp
 
+        from .gds import get_xdr_stream
+
+        owned_stream = None
+        if stream is None:
+            stream = get_xdr_stream()
+            owned_stream = stream
+
         native_dtype = cp.dtype(self.dtype_char)
         if out is None:
             out = cp.empty(self.shape, dtype=native_dtype)
@@ -114,6 +121,8 @@ class GpuImageReader:
                     )
                 apply_bzero_bscale(out, self.bzero, self.bscale)
 
+        if owned_stream is not None:
+            owned_stream.synchronize()
         return out
 
 
@@ -582,6 +591,11 @@ class GpuCompImageReader:
             loader is created and closed within this call.
         """
         import cupy as cp
+
+        from .gds import get_xdr_stream
+
+        if stream is None:
+            stream = get_xdr_stream()
 
         plan = self.prepare_plan(section=section)
 
