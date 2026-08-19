@@ -546,6 +546,7 @@ def gpu_gzip_decompress_batch(
     use_cpp_helper: str | bool = "auto",
     use_native_pool: bool = False,
     keepalive: list | None = None,
+    header_sizes=None,
 ):
     """Batch-decompress gzip tiles already resident on the device.
 
@@ -568,6 +569,10 @@ def gpu_gzip_decompress_batch(
     keepalive : list or None
         Optional owner list that keeps pooled scratch alive until the caller's
         stream event says the decode/scatter work has completed.
+    header_sizes : array-like of int64 or None
+        Optional precomputed per-tile gzip header lengths (parsed host-side
+        from the staging buffer). When given, the blocking D2H header peek
+        is skipped. Ignored when ``gzip_wrapped`` is False.
 
     Returns
     -------
@@ -584,9 +589,18 @@ def gpu_gzip_decompress_batch(
     n = rel_offsets.size
 
     if gzip_wrapped:
-        header_sizes = _compute_header_sizes_from_device(
-            d_concat, rel_offsets, lengths
-        )
+        if header_sizes is not None:
+            # Precomputed host-side (e.g. from the pinned staging buffer
+            # before H2D) — skips the blocking D2H header peek.
+            header_sizes = np.asarray(header_sizes, dtype=np.int64)
+            if header_sizes.size != n:
+                raise ValueError(
+                    "header_sizes must have one entry per gzip tile"
+                )
+        else:
+            header_sizes = _compute_header_sizes_from_device(
+                d_concat, rel_offsets, lengths
+            )
         trailer_sizes = np.full(n, 8, dtype=np.int64)
     else:
         header_sizes = np.zeros(n, dtype=np.int64)

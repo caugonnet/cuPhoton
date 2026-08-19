@@ -108,6 +108,9 @@ class PrefetchedFile:
     host_buf: object  # pinned uint8 host buffer or native device batch buffer
     hdus: list[_HduPlan]
     buffer_base_offset: int = 0
+    # Optional per-HDU-slot precomputed gzip header lengths (host-side
+    # parse of the staging bytes); see _CompBatchEntry.header_sizes.
+    hdu_header_sizes: dict | None = None
 
 
 @dataclass
@@ -240,6 +243,10 @@ class _CompBatchEntry:
     file_host_buf: object
     out: object
     file_buffer_offset: int = 0
+    # Optional per-tile gzip header lengths precomputed host-side (from the
+    # pinned staging bytes). When every entry in a batch carries them, the
+    # decode skips its blocking D2H header peek.
+    header_sizes: object = None
 
 
 @dataclass
@@ -420,6 +427,9 @@ def _consume_comp_batch(
     lengths_parts = []
     out_bytes_parts = []
     postprocess_ranges = []
+    header_sizes_parts = (
+        [] if all(e.header_sizes is not None for e in entries) else None
+    )
 
     comp_cursor = 0
     tile_cursor = 0
@@ -453,6 +463,8 @@ def _consume_comp_batch(
             rel_offsets_parts.append(plan_item.heap_rel_offsets + comp_base)
             lengths_parts.append(plan["sel_lengths"])
             out_bytes_parts.append(plan["out_bytes"])
+            if header_sizes_parts is not None:
+                header_sizes_parts.append(entry.header_sizes)
             postprocess_ranges.append(
                 (
                     entry,
@@ -471,6 +483,11 @@ def _consume_comp_batch(
         rel_offsets = np.concatenate(rel_offsets_parts)
         lengths = np.concatenate(lengths_parts)
         out_bytes = np.concatenate(out_bytes_parts)
+        header_sizes = (
+            np.concatenate(header_sizes_parts)
+            if header_sizes_parts is not None
+            else None
+        )
 
         d_pixels, tile_byte_offsets_np = (
             GpuCompImageReader.inflate_device_heap(
@@ -480,6 +497,7 @@ def _consume_comp_batch(
                 out_bytes=out_bytes,
                 stream=stream,
                 keepalive=keepalive,
+                header_sizes=header_sizes,
             )
         )
         if keepalive is not None:
@@ -571,6 +589,7 @@ def _consume_prefetched_group(
                         file_host_buf=item.host_buf,
                         out=target,
                         file_buffer_offset=item.buffer_base_offset,
+                        header_sizes=(item.hdu_header_sizes or {}).get(slot),
                     )
                 )
             elif plan_item.kind == "image":
@@ -1184,11 +1203,15 @@ def batch_to_device_stream(
     native_batcher
         "auto" uses the C++ KvikIO batch builder when available and falls back
         to the Python prefetcher otherwise. True requires the native builder.
-        False always uses the Python prefetcher.
+        False always uses the Python prefetcher. "stf" selects the
+        experimental CUDASTF-backed pipeline (requires the cuda-stf
+        package; see `cuphoton.xdr.stf_prefetch`).
     section
         Optional 2D ROI applied uniformly to CompImageHDUs.
     stream
-        Optional CuPy stream for the consumer side.
+        Optional CuPy stream for the consumer side. Defaults to the
+        dedicated xdr stream (see ``gds.get_xdr_stream``), which is
+        synchronized before this function returns.
     out
         Optional preallocated output array, or one array per HDU index. Each
         array must have shape ``(len(paths), ...)``, the expected dtype, and
@@ -1222,16 +1245,55 @@ def batch_to_device_stream(
     if (
         native_batcher is not True
         and native_batcher is not False
-        and native_batcher != "auto"
+        and native_batcher not in ("auto", "stf")
     ):
-        raise ValueError("native_batcher must be 'auto', True, or False")
+        raise ValueError(
+            "native_batcher must be 'auto', 'stf', True, or False"
+        )
     configure_kvikio_parallelism()
-    NativeBatchBuilder, native_plan_files = _native_batch_components(
-        native_batcher
+    use_stf = native_batcher == "stf"
+    NativeBatchBuilder, native_plan_files = (
+        (None, None)
+        if use_stf
+        else _native_batch_components(native_batcher)
     )
+
+    # stf-port spike, lane 0: run the whole pipeline on a dedicated
+    # non-null stream instead of the null stream when the caller does not
+    # provide one. Order it after the caller's current stream on entry and
+    # synchronize it before returning, so caller-visible semantics are
+    # unchanged while the pipeline itself is null-stream-free.
+    owned_stream = None
+    if stream is None:
+        import cupy as cp
+
+        from .gds import get_xdr_stream
+
+        stream = get_xdr_stream()
+        owned_stream = stream
+        entry_event = cp.cuda.Event(block=False, disable_timing=True)
+        entry_event.record(cp.cuda.get_current_stream())
+        stream.wait_event(entry_event)
 
     specs = _probe_output_specs(paths[0], hdu_indices, section=section)
     outs = _prepare_output_arrays(out, specs, n_files)
+
+    if use_stf:
+        from .stf_prefetch import consume_stf_batches
+
+        consume_stf_batches(
+            paths,
+            hdu_indices,
+            outs,
+            decode_batch_files=decode_batch_files,
+            native_read_threads=native_read_threads,
+            native_plan_threads=native_plan_threads,
+            section=section,
+            stream=stream,
+        )
+        if owned_stream is not None:
+            owned_stream.synchronize()
+        return tuple(outs)
 
     if NativeBatchBuilder is not None:
         _consume_native_batches(
@@ -1247,6 +1309,8 @@ def batch_to_device_stream(
             NativeBatchBuilder=NativeBatchBuilder,
             native_plan_files=native_plan_files,
         )
+        if owned_stream is not None:
+            owned_stream.synchronize()
         return tuple(outs)
 
     # Kick off the prefetcher.
@@ -1291,4 +1355,6 @@ def batch_to_device_stream(
     if prefetcher.error is not None:
         raise prefetcher.error
 
+    if owned_stream is not None:
+        owned_stream.synchronize()
     return tuple(outs)

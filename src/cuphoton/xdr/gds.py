@@ -41,6 +41,30 @@ def configure_kvikio_parallelism() -> int:
     return num_threads
 
 
+# Dedicated per-device streams for xdr GPU work (stf-port spike, lane 0:
+# keep the FITS pipeline off the null stream so it can overlap with, and
+# stay independent from, other work in the process).
+_XDR_STREAMS: dict = {}
+
+
+def get_xdr_stream():
+    """Return the dedicated non-null CuPy stream for xdr on this device.
+
+    Lazily creates one non-blocking stream per device and caches it.
+    Entry points that used to default to the null stream now default to
+    this stream and synchronize it before handing results back, so the
+    caller-visible semantics are unchanged.
+    """
+    import cupy as cp
+
+    device_id = int(cp.cuda.Device().id)
+    stream = _XDR_STREAMS.get(device_id)
+    if stream is None:
+        stream = cp.cuda.Stream(non_blocking=True)
+        _XDR_STREAMS[device_id] = stream
+    return stream
+
+
 @contextmanager
 def open_cufile(path: str | Path):
     """Open a kvikio.CuFile (or a MockCuFile when storage_cache is active).

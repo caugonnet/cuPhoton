@@ -53,7 +53,8 @@ def batch_to_device(
         HDU indices to load from each file. All files must have matching
         HDU shapes/dtypes at the same index.
     stream : cupy.cuda.Stream or None
-        Stream to run the reads on. Defaults to the null stream.
+        Stream to run the reads on. Defaults to the dedicated xdr
+        stream (``gds.get_xdr_stream``), synchronized before return.
     out : cupy.ndarray or sequence of cupy.ndarray, optional
         Preallocated output buffer(s). One buffer is required per HDU index,
         each shaped ``(N, H, W)`` or the section shape.
