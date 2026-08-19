@@ -160,7 +160,7 @@ def parse_hdu_indices(value: str) -> tuple[int, ...]:
 
 
 def parse_native_batcher(value: str) -> str | bool:
-    return {"auto": "auto", "on": True, "off": False}[value]
+    return {"auto": "auto", "on": True, "off": False, "stf": "stf"}[value]
 
 
 def discover_fits_paths(
