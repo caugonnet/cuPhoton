@@ -32,7 +32,7 @@ _KNOWN_COMMAND_EXCEPTIONS = (
 class NativeBatcherInvariant(SetInvariant):
     """Native batcher selection."""
 
-    _set = {"auto", "on", "off"}
+    _set = {"auto", "on", "off", "stf"}
 
 
 class MockStorageInvariant(SetInvariant):
@@ -127,7 +127,7 @@ class BenchmarkFitsCommand(InvariantAwareCommand):
         _arg = "--native-batcher"
         _mandatory = False
         _default = "auto"
-        _metavar = "{auto,on,off}"
+        _metavar = "{auto,on,off,stf}"
 
     class MockStorageArg(MockStorageInvariant):
         _arg = "--mock-storage"
